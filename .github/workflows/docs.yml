@@ -41,6 +41,8 @@ jobs:
         run: julia --project=docs/ docs/make_zh.jl warnonly=true
          
   sync:
+    # Only upstream pushes publish the mirror. Fork PRs lack the GitLab secret.
+    if: github.event_name == 'push' && github.repository == 'MagneticSimulation/MicroMagnetic.jl'
     needs: build
     runs-on: ubuntu-latest
     strategy:
