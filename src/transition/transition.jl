@@ -320,7 +320,7 @@ function _duplicate_transition_path(
             barrier_tolerance > 0 &&
             abs(candidate.saddle.energy - path.saddle.energy) <
             barrier_tolerance
-        (same_saddle || equivalent_barrier) && return true
+        same_saddle && return true
     end
     return false
 end
@@ -504,6 +504,25 @@ end
 
 function _write_transition(path::TransitionPath, folder, create_sim)
     mkpath(folder)
+    open(joinpath(folder, "validation.txt"), "w") do io
+        println(io, "ordinary_converged=",path.ordinary_converged)
+        println(io, "climbing_converged=",path.climbing_converged)
+        println(io, "ordinary_maximum_force_J=",path.ordinary_maximum_force)
+        println(io, "climbing_maximum_force_J=",path.climbing_maximum_force)
+        println(io, "saddle_first_order=",path.saddle.first_order)
+        println(io, "saddle_gradient_J=",path.saddle.maximum_gradient)
+        println(io, "saddle_eigenvalues_J=",join(path.saddle.eigenvalues,','))
+        println(io, "saddle_residuals_J=",join(path.saddle.residuals,','))
+        println(io, "spacing_ratio=",_reaction_spacing_ratio(path.reaction_coordinate))
+        println(io, "forward_barrier_meV=",path.forward_barrier/meV)
+        println(io, "reverse_barrier_meV=",path.reverse_barrier/meV)
+        backend = _TransitionBackend(create_sim)
+        gradient = create_zeros(size(path.images,1))
+        for image in (1,size(path.images,2))
+            _transition_gradient!(gradient,backend,_device_vector(path.images[:,image]))
+            println(io, "endpoint_",image,"_gradient_J=",_maximum_site_norm(gradient,backend))
+        end
+    end
     open(joinpath(folder, "energy.txt"), "w") do io
         print(io, "# steps")
         for image in eachindex(path.energies)
@@ -590,7 +609,7 @@ function _validated_gneb_saddle(
     maximum_gradient = _maximum_site_norm(gradient, backend)
     negative_count = count(<(-eigenvalue_tolerance), modes.eigenvalues)
     first_order = maximum_gradient <= force_tolerance &&
-                  negative_count == 1
+                  _certified_hessian_index(modes, eigenvalue_tolerance) == 1
     unstable_index = argmin(modes.eigenvalues)
     return SaddlePoint(
         spin, energy,
@@ -606,11 +625,7 @@ end
 Search Hessian modes in both directions, validate first-order saddles, relax
 the two branches, and refine each accepted connection with ordinary and
 climbing-image GNEB. Failed candidates are recorded without stopping the
-remaining search. The dedicated GNEB solver uses joules for both the
-Riemannian energy gradient and `spring_constant`. Set `exploration_depth > 0`
-to repeat the same mode search from newly discovered endpoint minima; any
-compatible discrete symmetry is detected there and used only as a numerical
-subspace constraint, never as a preassigned transition label.
+remaining search.
 
 The exploration strategy follows the systematic saddle-point search (SPS)
 method of G. P. Müller et al., *Phys. Rev. Lett.* **121**, 197202 (2018),
@@ -619,10 +634,135 @@ with the GNEB method of P. F. Bessarab, V. M. Uzdin, and H. Jónsson,
 *Comput. Phys. Commun.* **196**, 335-347 (2015),
 https://doi.org/10.1016/j.cpc.2015.07.001.
 
-When `output_folder` is set, the default output contains only the relaxed
-minimum, Hessian modes, the attempts table, accepted transition folders, and a
-combined energy table. Set `save_diagnostics=true` to additionally write MMF
-and GNEB iteration histories under `diagnostics/`.
+# Arguments
+
+## Required
+- `create_sim`: a zero-argument function that returns a fresh, equivalent
+  simulation.
+- `minimum_spin`: the relaxed minimum spin configuration (3N-element vector)
+  from which transitions are searched.
+
+## Hessian mode computation
+- `n_modes::Int=6`: number of lowest Hessian eigenpairs to compute at the
+  minimum.
+- `initial_modes=nothing`: pre-supplied seed vectors for the Hessian solve.
+  Can be a matrix with one column per mode, or `nothing` for random init.
+- `directions=(-1, 1)`: tuple of directions to explore each mode.
+  `-1` follows the mode backward, `1` follows it forward.
+- `tracking_n_modes::Int=max(2, n_modes)`: number of Hessian modes to
+  compute during saddle tracking (mode updates in MMF).
+- `tracking_mode_buffer::Int=1`: number of extra modes to compute beyond
+  `tracking_n_modes` for more robust mode tracking.
+- `resume_result=nothing`: historical results lack Hamiltonian and validation
+  provenance. To start a new search with the same eigenvectors, pass
+  `initial_modes=old_result.modes.eigenvectors`.
+- `on_attempt=nothing`: optional callback `(mode_index, direction, status)`
+  called after each mode-direction attempt.
+- `exploration_depth::Int=0`: recursion depth for exploring transitions
+  from newly discovered endpoint minima. `0` means only the initial
+  minimum is searched.
+- `symmetry=nothing`: optional discrete symmetry for subspace projection
+  during Hessian solves.
+
+## Saddle search (MMF) — passed to `find_saddle`
+- `saddle_maximum_steps::Int=4000`: maximum MMF steps per saddle search.
+- `saddle_step_size::Real=0.03`: initial step size for the climbing phase.
+- `saddle_mode_update_every::Int=20`: recompute Hessian modes every N steps.
+- `gradient_tolerance::Real=5e-27`: stationary gradient tolerance, in joules.
+- `saddle_entry_gradient_tolerance::Real=5e-2meV`: legacy compatibility keyword; ignored.
+  Acceptance always uses `gradient_tolerance`.
+- `eigenvalue_tolerance::Real=1e-25`: threshold (in joules) for counting
+  negative eigenvalues.
+- `transverse_relaxation::Real=0.0`: fraction of orthogonal gradient
+  relaxed before force inversion.
+- `saddle_solver::Symbol=:lbfgs_atlas`: solver for the MMF climbing phase.
+- `tangent_basis::Symbol=:full_2N`: tangent-space basis for Hessian solves.
+
+## Saddle branch relaxation
+- `branch_perturbation::Real=0.03`: perturbation magnitude (angular) applied
+  along the unstable mode to generate the two branch starting points.
+- `branch_maximum_steps::Int=20_000`: maximum energy-scaled manifold minimization steps per branch.
+- `branch_stopping_dmdt::Real=1e-5`: legacy compatibility keyword; direct
+  energy-gradient convergence is used instead.
+
+## Transition validation
+- `minimum_match_tolerance::Real=0.15`: maximum RMS distance between a branch
+  endpoint and the original minimum for the saddle to be considered connected
+  to the initial state. Larger values accept more distant matches.
+- `distinct_minimum_tolerance::Real=0.05`: minimum RMS distance between the
+  two branch endpoints. Saddles with endpoints closer than this are
+  considered return-type transitions.
+- `duplicate_tolerance::Real=0.05`: maximum RMS distance between saddle
+  configurations for two transitions to be considered duplicates.
+- `equivalent_barrier_tolerance::Real=0.1meV`: legacy compatibility keyword;
+  equal barriers alone no longer merge distinct saddle configurations.
+
+## GNEB refinement
+- `n_transitions::Int=0`: maximum number of transitions to accept.
+  `0` means unlimited.
+- `images::Int=21`: number of GNEB images (including endpoints).
+- `spring_constant::Real=meV`: spring constant for the GNEB elastic band,
+  in joules.
+- `ordinary_maximum_steps::Int=20_000`: maximum steps for the ordinary
+  (non-climbing) GNEB relaxation.
+- `ordinary_force_tolerance::Real=1e-4meV`: force tolerance for the
+  ordinary GNEB band, in joules.
+- `climbing_maximum_steps::Int=20_000`: maximum steps for the climbing-image
+  GNEB relaxation.
+- `climbing_force_tolerance=nothing`: force tolerance for the climbing GNEB.
+  Defaults to `min(5e-5meV, 0.5 * saddle_energy_tolerance / active_spins)`.
+- `gneb_time_step::Real=0.1`: time step for the GNEB driver.
+- `gneb_mass::Real=1.0`: mass parameter for the GNEB velocity Verlet driver.
+- `gneb_maximum_step::Real=0.03`: maximum step size for GNEB.
+- `gneb_solver::Symbol=:vp`: GNEB solver. `:vp` for velocity projection
+  (Spirit default), `:fire` for FIRE.
+- `spring_force_ratio::Real=0.0`: ratio of spring force to the true force
+  component along the path tangent. 0.0 disables (Spirit default).
+- `path_shortening_constant::Real=0.0`: constant for the path-shortening
+  term. 0.0 disables (Spirit default).
+- `require_gneb_convergence::Bool=true`: required. `false` raises an error.
+  Use `find_saddle` or `GNEB` directly to inspect unfinished candidates.
+- `maximum_spacing_ratio::Real=3.0`: maximum allowed ratio of the largest
+  to smallest image spacing on the reaction coordinate.
+- `saddle_energy_tolerance::Real=0.1meV`: maximum allowed discrepancy
+  between the path maximum and the refined climbing saddle, and the
+  tolerance for additional energy reversals along each branch.
+
+## Freeze mode (passed to `find_saddle`)
+- `freeze_mode::Bool=false`: freeze the initial mode direction during MMF.
+- `hybrid_freeze::Bool=false`: use freeze mode initially, then switch to
+  standard MMF after `freeze_steps` steps.
+- `freeze_steps::Int=500`: number of freeze-mode steps before switching.
+- `hybrid_switch_threshold::Real=1e-23`: (reserved) energy threshold.
+
+## Hessian solve parameters (passed through)
+- `finite_difference_step::Real=2e-3`: angular spin displacement.
+- `krylov_dimension::Int=max(28, n_modes + 2)`: Krylov subspace size.
+- `tracking_krylov_dimension::Int=max(28, tracking_n_modes + 2)`: Krylov
+  subspace size for mode tracking.
+- `maximum_restarts::Int=5`: maximum Lanczos restarts.
+- `residual_tolerance::Real=1e-28`: absolute residual tolerance, in joules.
+- `relative_residual_tolerance::Real=5e-3`: dimensionless relative tolerance.
+- `breakdown_tolerance::Real=1e-30`: Lanczos breakdown threshold.
+- `random_seed::Int=314159`: random seed for reproducibility.
+
+## Output
+- `output_folder=nothing`: if set, saves the minimum, Hessian modes, attempts
+  table, accepted transition folders, and a combined energy table. Set
+  `save_diagnostics=true` to also write MMF and GNEB iteration histories
+  under `diagnostics/`.
+- `save_data_every::Int=20`: save GNEB band data every N steps.
+- `save_diagnostics::Bool=false`: if `true`, save detailed MMF and GNEB
+  iteration histories.
+- `using_time_factor::Bool=true`: legacy branch-relaxation keyword;
+  SPS optimizers use dimensionless iteration steps, not physical time.
+
+# Returns
+
+A `TransitionResult` containing:
+- `modes::HessianModes`: the Hessian eigensystem used for the search.
+- `transitions::Vector{TransitionPath}`: validated GNEB transition paths.
+- `attempts::Vector{NamedTuple}`: outcome of every explored mode and direction.
 """
 function find_transitions(
     create_sim, minimum_spin;
@@ -642,8 +782,8 @@ function find_transitions(
     saddle_maximum_steps::Int=4000, saddle_step_size::Real=0.03,
     saddle_mode_update_every::Int=20,
     gradient_tolerance::Real=5e-27,
-    saddle_entry_gradient_tolerance::Real=2e-3meV,
-    eigenvalue_tolerance::Real=1e-28,
+    saddle_entry_gradient_tolerance::Real=5e-2meV,
+    eigenvalue_tolerance::Real=1e-25,
     transverse_relaxation::Real=0.0,
     branch_perturbation::Real=0.03,
     branch_maximum_steps::Int=20_000,
@@ -671,9 +811,15 @@ function find_transitions(
     saddle_solver::Symbol=:lbfgs_atlas,
     spring_force_ratio::Real=0.0,
     path_shortening_constant::Real=0.0,
-    tangent_basis::Symbol=:full_2N)
+    tangent_basis::Symbol=:full_2N,
+    freeze_mode::Bool=false,
+    hybrid_freeze::Bool=false,
+    hybrid_switch_threshold::Real=1e-23,
+    freeze_steps::Int=500)
 
     images >= 5 || error("images must be at least 5.")
+    isnothing(resume_result) || error("resume_result has no Hamiltonian/validation provenance; start a fresh search using initial_modes=old_result.modes.eigenvectors")
+    require_gneb_convergence || error("find_transitions returns validated paths only; use find_saddle/GNEB for unfinished candidates")
     all(direction -> direction in (-1, 1), directions) ||
         error("directions may contain only -1 and 1.")
     tracking_mode_buffer >= 0 ||
@@ -696,11 +842,7 @@ function find_transitions(
     spring_constant > 0 ||
         error("spring_constant must be positive.")
     minimum = Float64.(Array(minimum_spin))
-    !isnothing(resume_result) && !(resume_result isa TransitionResult) &&
-        error("resume_result must be a TransitionResult.")
-    modes = if !isnothing(resume_result)
-        resume_result.modes
-    elseif isnothing(initial_modes)
+    modes = if isnothing(initial_modes)
         _compute_hessian_modes(
             backend, minimum; n_modes=n_modes,
             finite_difference_step=finite_difference_step,
@@ -719,15 +861,22 @@ function find_transitions(
             relative_residual_tolerance=relative_residual_tolerance,
             symmetry=symmetry)
     end
+    initial_gradient = create_zeros(length(minimum))
+    _transition_gradient!(initial_gradient, backend, _device_vector(minimum))
+    _maximum_site_norm(initial_gradient, backend) <= gradient_tolerance ||
+        error("Supplied minimum is not stationary; call relax_transition first")
+    minimum_modes = isnothing(symmetry) && isnothing(initial_modes) && length(modes.eigenvalues) >= 2 ? modes :
+        _compute_hessian_modes(backend, minimum; n_modes=2,
+            krylov_dimension=max(krylov_dimension,4), maximum_restarts=maximum_restarts,
+            finite_difference_step=finite_difference_step, residual_tolerance=residual_tolerance,
+            relative_residual_tolerance=relative_residual_tolerance,
+            breakdown_tolerance=breakdown_tolerance, random_seed=random_seed,
+            tangent_basis=tangent_basis)
+    _certified_hessian_index(minimum_modes,eigenvalue_tolerance) == 0 ||
+        error("Supplied minimum has negative or unresolved low modes")
     candidate_count = size(modes.eigenvectors, 2)
-    transitions = isnothing(resume_result) ?
-                  TransitionPath[] : copy(resume_result.transitions)
-    attempts = isnothing(resume_result) ?
-               NamedTuple[] : copy(resume_result.attempts)
-    completed_attempts = Set(
-        (attempt.mode_index, attempt.direction) for attempt in attempts
-        if get(attempt, :minimum_index, 1) == 1 &&
-           !(attempt.status in (:failed, :incomplete)))
+    transitions = TransitionPath[]
+    attempts = NamedTuple[]
 
     if !isnothing(output_folder)
         mkpath(output_folder)
@@ -739,7 +888,6 @@ function find_transitions(
     stop_search = false
     for mode_index in 1:candidate_count
         for direction in directions
-        (mode_index, direction) in completed_attempts && continue
         status, detail = :failed, ""
         try
             tracked_mode_count = min(
@@ -750,8 +898,7 @@ function find_transitions(
                 direction=direction, maximum_steps=saddle_maximum_steps,
                 step_size=saddle_step_size,
                 mode_update_every=saddle_mode_update_every,
-                gradient_tolerance=max(
-                    gradient_tolerance, saddle_entry_gradient_tolerance),
+                gradient_tolerance=gradient_tolerance,
                 eigenvalue_tolerance=eigenvalue_tolerance,
                 transverse_relaxation=transverse_relaxation,
                 n_modes=tracked_mode_count,
@@ -766,22 +913,23 @@ function find_transitions(
                             (direction > 0 ? 1 : 2),
                 symmetry=symmetry,
                 solver=saddle_solver,
-                tangent_basis=tangent_basis)
+                tangent_basis=tangent_basis,
+                freeze_mode=freeze_mode,
+                hybrid_freeze=hybrid_freeze,
+                hybrid_switch_threshold=hybrid_switch_threshold,
+                freeze_steps=freeze_steps)
             !isnothing(output_folder) && save_diagnostics &&
                 _write_mmf_history(
                     saddle, joinpath(output_folder, "diagnostics"),
                     mode_index, direction)
-            saddle.negative_mode_count == 1 &&
-                saddle.maximum_gradient <= saddle_entry_gradient_tolerance ||
-                error("candidate did not reach the index-one GNEB entry " *
-                      "region (negative_modes=$(saddle.negative_mode_count), " *
-                      "maximum_gradient=$(saddle.maximum_gradient) J)")
+            saddle.converged && saddle.first_order ||
+                error("MMF did not converge to a validated first-order saddle")
 
             minus_state, plus_state = _relax_saddle_branches(
                 backend, saddle; perturbation=branch_perturbation,
                 maximum_steps=branch_maximum_steps,
                 stopping_dmdt=branch_stopping_dmdt,
-                using_time_factor=using_time_factor)
+                using_time_factor=using_time_factor, gradient_tolerance=gradient_tolerance)
             minus_distance = _spin_rms_distance(
                 minimum, minus_state.spin, backend.active_cpu)
             plus_distance = _spin_rms_distance(
@@ -792,18 +940,42 @@ function find_transitions(
             near_distance = min(minus_distance, plus_distance)
             endpoint_distance = _spin_rms_distance(
                 minus_state.spin, plus_state.spin, backend.active_cpu)
-            minus_state.converged ||
-                error("negative saddle branch relaxation did not converge " *
-                      "(maximum_dmdt=$(minus_state.maximum_dmdt))")
-            plus_state.converged ||
-                error("positive saddle branch relaxation did not converge " *
-                      "(maximum_dmdt=$(plus_state.maximum_dmdt))")
+            minus_state.converged && plus_state.converged ||
+                error("Saddle branch minimization did not converge")
             near_distance <= minimum_match_tolerance ||
-                error("neither saddle branch returned to the supplied minimum " *
-                      "(distances=$minus_distance,$plus_distance)")
+                error("Neither saddle branch returned to the supplied minimum")
             endpoint_distance >= distinct_minimum_tolerance ||
-                error("both saddle branches relaxed to the same minimum " *
-                      "(distance=$endpoint_distance)")
+                error("Both saddle branches returned to the same minimum")
+            for endpoint in (minus_state, plus_state)
+                endpoint_modes = _compute_hessian_modes(backend, endpoint.spin; n_modes=2,
+                    krylov_dimension=max(tracking_krylov_dimension,4), maximum_restarts=maximum_restarts,
+                    finite_difference_step=finite_difference_step, residual_tolerance=residual_tolerance,
+                    relative_residual_tolerance=relative_residual_tolerance,
+                    breakdown_tolerance=breakdown_tolerance, random_seed=random_seed,
+                    tangent_basis=tangent_basis)
+                _certified_hessian_index(endpoint_modes,eigenvalue_tolerance) == 0 ||
+                    error("Branch endpoint has negative or unresolved low modes")
+            end
+
+            # Save saddle and endpoint structures early so they are available
+            # even if the subsequent GNEB construction fails.
+            if !isnothing(output_folder) && save_diagnostics
+                candidate_folder = joinpath(
+                    output_folder, "diagnostics",
+                    @sprintf("mode_%02d_%s", mode_index,
+                             direction > 0 ? "plus" : "minus"))
+                mkpath(candidate_folder)
+                _save_transition_spin(
+                    create_sim, saddle.spin,
+                    joinpath(candidate_folder, "saddle"))
+                _save_transition_spin(
+                    create_sim, far_state.spin,
+                    joinpath(candidate_folder, "endpoint"))
+                _save_transition_spin(
+                    create_sim, near_state.spin,
+                    joinpath(candidate_folder, "near_minimum"))
+                @info "saved saddle and endpoint structures" folder=candidate_folder
+            end
 
             duplicate = any(transitions) do path
                 same_endpoint = _spin_rms_distance(
@@ -812,11 +984,7 @@ function find_transitions(
                 same_saddle = _spin_rms_distance(
                     path.saddle.spin, saddle.spin,
                     backend.active_cpu) < duplicate_tolerance
-                equivalent_barrier =
-                    equivalent_barrier_tolerance > 0 &&
-                    abs(path.saddle.energy - saddle.energy) <
-                    equivalent_barrier_tolerance
-                return same_endpoint && (same_saddle || equivalent_barrier)
+                return same_endpoint && same_saddle
             end
             duplicate && error("transition duplicates an accepted path")
 
@@ -902,9 +1070,7 @@ function find_transitions(
                 on_step=stop_unstable_climbing,
                 spring_force_ratio=spring_force_ratio,
                 path_shortening_constant=path_shortening_constant)
-            climbing_unstable[] &&
-                error("climbing-image GNEB became unstable relative to " *
-                      "its converged ordinary band")
+            climbing_unstable[] && error("climbing-image GNEB became unstable relative to its converged ordinary band")
             climbing_maximum_force = band.maximum_force
             climbing_converged = band.converged
             require_gneb_convergence && !climbing_converged &&
@@ -925,8 +1091,8 @@ function find_transitions(
                 force_tolerance=resolved_climbing_force_tolerance,
                 eigenvalue_tolerance=eigenvalue_tolerance,
                 tangent_basis=tangent_basis)
-            !require_gneb_convergence || refined_saddle.first_order ||
-                error("climbing GNEB image is not a validated first-order " *
+            refined_saddle.converged && refined_saddle.first_order ||
+                error("climbing GNEB image is not a validated " *
                       "saddle (negative_modes=" *
                       "$(refined_saddle.negative_mode_count))")
             path = _collect_transition_path(
@@ -934,15 +1100,20 @@ function find_transitions(
                 backend.active_cpu,
                 ordinary_maximum_force, climbing_maximum_force,
                 ordinary_converged, climbing_converged)
+            1 < path.saddle_index < length(path.energies) ||
+                error("GNEB energy maximum is an endpoint")
+            path.forward_barrier > 0 && path.reverse_barrier > 0 ||
+                error("GNEB does not connect two minima through an interior barrier")
             path.valid || error("refined GNEB path contains invalid spins")
             spacing_ratio = _reaction_spacing_ratio(path.reaction_coordinate)
             spacing_ratio <= maximum_spacing_ratio ||
                 error("refined GNEB image spacing ratio is $spacing_ratio")
-            saddle_barrier = refined_saddle.energy - path.energies[1]
-            barrier_error = abs(path.forward_barrier - saddle_barrier)
+            barrier_error = abs(path.forward_barrier - (refined_saddle.energy - path.energies[1]))
             barrier_error <= saddle_energy_tolerance ||
-                error("climbing GNEB barrier disagrees with the MMF saddle " *
-                      "by $(barrier_error / meV) meV")
+                error("Path maximum disagrees with climbing saddle by $(barrier_error / meV) meV")
+            maximum(-diff(path.energies[1:path.saddle_index]); init=0.0) <= saddle_energy_tolerance &&
+                maximum(diff(path.energies[path.saddle_index:end]); init=0.0) <= saddle_energy_tolerance ||
+                error("Path contains additional resolved energy reversals; split it into elementary transitions")
             push!(transitions, path)
             status, detail = :accepted, "first-order saddle and GNEB path accepted"
             if !isnothing(output_folder)
@@ -1023,7 +1194,11 @@ function find_transitions(
             saddle_solver=saddle_solver,
             spring_force_ratio=spring_force_ratio,
             path_shortening_constant=path_shortening_constant,
-            tangent_basis=tangent_basis)
+            tangent_basis=tangent_basis,
+            freeze_mode=freeze_mode,
+            hybrid_freeze=hybrid_freeze,
+            hybrid_switch_threshold=hybrid_switch_threshold,
+            freeze_steps=freeze_steps)
         stop_search = _explore_transition_endpoints!(
             create_sim, minimum, modes, transitions, attempts,
             backend, search_keywords;

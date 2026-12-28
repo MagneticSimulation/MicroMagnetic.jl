@@ -210,9 +210,10 @@ function _update_gneb_reaction_coordinate!(band::GNEB)
         _gneb_log_map!(
             segment, view(band.images, :, image - 1),
             view(band.images, :, image), band.backend)
+        segment_length = Float64(norm(segment))
+        segment_length > 1e-12 || error("GNEB has coincident adjacent images; resample the seed path")
         band.reaction_coordinate[image] =
-            band.reaction_coordinate[image - 1] +
-            Float64(norm(segment))
+            band.reaction_coordinate[image - 1] + segment_length
     end
     for image in 2:(size(band.images, 2) - 1)
         _transport_tangent!(
@@ -512,8 +513,9 @@ function _gneb_velocity_projection_step!(
                           (0.5 / mass) * time_step *
                           inverse_energy_scale * force
         local_scale = _maximum_site_norm(displacement, band.backend)
-        scale = 1.0
         local_scale == 0 && continue
+        # Retraction rotates by atan(|displacement|); cap the actual site angle.
+        scale = min(1.0, tan(min(maximum_step, pi/4)) / local_scale)
         kernel! = _gneb_retraction_step_kernel!(
             get_backend(band.images), groupsize[])
         kernel!(
@@ -540,7 +542,7 @@ function _gneb_fire_step!(
         end
         positive_steps += 1
         if positive_steps > 5
-            time_step = min(0.5, 1.1 * time_step)
+            time_step = min(0.05, 1.1 * time_step)
             alpha *= 0.99
         end
     else
@@ -557,12 +559,17 @@ function _gneb_fire_step!(
         end
         velocity = view(band.velocity, :, image)
         displacement = view(band.tangents, :, image)
+        # An individual image must not retain uphill momentum just because
+        # other images make the total chain power positive.
+        dot(velocity, view(band.forces, :, image)) < 0 && fill!(velocity, 0)
         displacement .= time_step .* velocity
         displacement_norm =
             _maximum_site_norm(displacement, band.backend)
         displacement_norm == 0 && continue
         scale = displacement_norm > maximum_step ?
                 maximum_step / displacement_norm : 1.0
+        # Keep momentum consistent with a clipped displacement.
+        scale < 1 && (velocity .*= scale)
         previous = copy(view(band.images, :, image))
         updated = similar(displacement)
         _geodesic_step!(
@@ -616,12 +623,12 @@ function _write_gneb_history(band::GNEB)
     end
     open(band.name * "_gneb_history.txt", "w") do io
         println(io,
-                "# step maximum_site_force_J maximum_component_J climbing_image")
-        println(io, "# <> <J> <J> <>")
+                "# step maximum_site_force_J maximum_component_J climbing_image time_step")
+        println(io, "# <> <J> <J> <> <>")
         for item in band.history
-            @printf(io, "%d %.16e %.16e %d\n", item.step,
+            @printf(io, "%d %.16e %.16e %d %.16e\n", item.step,
                     item.maximum_force, item.maximum_component,
-                    item.climbing_image)
+                    item.climbing_image, get(item, :time_step, NaN))
         end
     end
     return nothing
@@ -686,7 +693,7 @@ function relax_gneb!(
     atlas_improving_steps = 0
     solver_state = _init_gneb_solver_state(
         solver, band, time_step, mass, maximum_step)
-    vp_accepted_images = solver === :vp ? similar(band.images) : nothing
+    vp_accepted_images = solver in (:vp, :fire) ? similar(band.images) : nothing
     atlas_accepted_images = solver === :lbfgs_atlas ? similar(band.images) : nothing
     if solver === :lbfgs_atlas && climbing
         # A climbing image starts close to a saddle, where Spirit's fixed
@@ -729,6 +736,7 @@ function relax_gneb!(
                 band, effective_time_step, Float64(mass),
                 Float64(maximum_step))
         elseif solver === :fire
+            copyto!(vp_accepted_images, band.images)
             fire_time_step, fire_alpha, fire_positive_steps =
                 _gneb_fire_step!(
                     band, effective_time_step, fire_alpha,
@@ -736,15 +744,40 @@ function relax_gneb!(
         elseif solver === :lbfgs_atlas
             copyto!(atlas_accepted_images, band.images)
             _gneb_lbfgs_step!(band, solver_state)
+            clipped = false
+            for image in 2:(size(band.images,2)-1)
+                old = view(atlas_accepted_images,:,image)
+                new = view(band.images,:,image)
+                displacement = view(band.segment_logs,:,image)
+                _gneb_log_map!(displacement,old,new,band.backend)
+                angle = _maximum_site_norm(displacement,band.backend)
+                if angle > maximum_step
+                    _geodesic_step!(new,old,displacement,maximum_step/angle,band.backend)
+                    clipped = true
+                end
+            end
+            clipped && _reset_solver_state!(solver_state)
         end
         !isnothing(symmetry) && _project_gneb_symmetry!(band, symmetry)
         _update_gneb!(band; spring_force_ratio=spring_force_ratio,
                       path_shortening_constant=path_shortening_constant)
-        if solver === :vp
+        if solver === :fire
+            # FIRE is not an energy minimizer for the nonconservative NEB force.
+            # Reject severe force growth, clear momentum, and reduce its step.
+            if !isfinite(band.maximum_force) || band.maximum_force > 1.25 * item.maximum_force
+                copyto!(band.images, vp_accepted_images)
+                fire_time_step *= 0.5
+                fire_alpha = 0.1
+                fire_positive_steps = 0
+                fill!(band.velocity, 0)
+                _update_gneb!(band; spring_force_ratio=spring_force_ratio,
+                              path_shortening_constant=path_shortening_constant)
+            end
+        elseif solver === :vp
             new_force = band.maximum_force
             old_force = item.maximum_force
-            if isfinite(old_force) && old_force > force_tolerance &&
-               new_force > 1.25 * old_force
+            if !isfinite(new_force) || (isfinite(old_force) && old_force > force_tolerance &&
+               new_force > 1.25 * old_force)
                 copyto!(band.images, vp_accepted_images)
                 vp_time_step = max(1e-12, 0.5 * vp_time_step)
                 vp_improving_steps = 0
@@ -766,8 +799,8 @@ function relax_gneb!(
         elseif solver === :lbfgs_atlas
             new_force = band.maximum_force
             old_force = item.maximum_force
-            if isfinite(old_force) && old_force > force_tolerance &&
-               new_force > 1.25 * old_force
+            if !isfinite(new_force) || (isfinite(old_force) && old_force > force_tolerance &&
+               new_force > 1.25 * old_force)
                 # Reject a step outside the local Atlas trust region.  Merely
                 # shrinking the next step leaves the chain in the overshot
                 # configuration and can trigger false instability rejection.
@@ -789,7 +822,21 @@ function relax_gneb!(
                 atlas_improving_steps = 0
             end
         end
+        current_step = solver === :fire ? fire_time_step :
+                       solver === :vp ? vp_time_step : solver_state.maxmove
+        if current_step <= 1e-12 && band.maximum_force >= force_tolerance
+            @warn "GNEB step collapsed before force convergence" solver current_step maximum_force=band.maximum_force
+            break
+        end
     end
+    _update_gneb!(band; spring_force_ratio=spring_force_ratio,
+                  path_shortening_constant=path_shortening_constant)
+    band.converged = band.maximum_force < force_tolerance
+    push!(band.history, (step=band.steps, maximum_force=band.maximum_force,
+        maximum_component=band.maximum_component, maximum_energy=maximum(band.energies),
+        climbing_image=band.climbing_image,
+        time_step=solver === :fire ? fire_time_step : solver === :vp ? vp_time_step : solver_state.maxmove,
+        solver=solver, energies=copy(band.energies), reaction_coordinate=copy(band.reaction_coordinate)))
     save_data_every > 0 && _write_gneb_history(band)
     return band
 end

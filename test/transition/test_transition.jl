@@ -163,26 +163,21 @@ end
 
 function test_automatic_transition()
     folder = mktempdir()
-    result = find_transitions(
-        transition_macrospin, [1.0, 0.0, 0.0];
-        n_modes=1, initial_modes=reshape([0.0, 1.0, 0.0], 3, 1),
-        directions=(1,), n_transitions=1, images=5,
-        output_folder=folder, finite_difference_step=1e-4,
-        krylov_dimension=3, maximum_restarts=3,
-        residual_tolerance=1e-27, saddle_maximum_steps=120,
-        saddle_step_size=0.06, gradient_tolerance=1e-27,
-        eigenvalue_tolerance=1e-27, transverse_relaxation=0.0,
-        branch_maximum_steps=100, branch_stopping_dmdt=1e-6,
-        spring_constant=1.0meV, ordinary_maximum_steps=2,
-        ordinary_force_tolerance=1e-30, climbing_maximum_steps=2,
-        climbing_force_tolerance=1e-30, save_data_every=-1,
-        using_time_factor=false, require_gneb_convergence=false)
-    @test length(result.transitions) == 1
-    @test result.attempts[1].status === :accepted
-    @test result.transitions[1].valid
-    @test result.transitions[1].zero_vector_count == 0
-    @test !result.transitions[1].ordinary_converged
-    @test !result.transitions[1].climbing_converged
+    @test_throws ErrorException find_transitions(transition_macrospin,
+        [1.0,0,0]; require_gneb_convergence=false)
+    result = find_transitions(transition_macrospin, [1.0,0,0];
+        n_modes=2, initial_modes=reshape([0.0,1,0],3,1), directions=(1,),
+        images=9, n_transitions=1, saddle_maximum_steps=1500, output_folder=folder,
+        saddle_solver=:fire, saddle_mode_update_every=1,
+        gradient_tolerance=1e-7meV, eigenvalue_tolerance=1e-6meV,
+        finite_difference_step=1e-5, residual_tolerance=1e-9meV,
+        relative_residual_tolerance=1e-6, krylov_dimension=4,
+        tracking_krylov_dimension=4, maximum_restarts=5,
+        branch_maximum_steps=1000, ordinary_maximum_steps=3000,
+        climbing_maximum_steps=3000, climbing_force_tolerance=1e-7meV,
+        ordinary_force_tolerance=1e-6meV, gneb_solver=:fire,
+        save_data_every=-1)
+    @test length(result.transitions)==1
     @test isfile(joinpath(folder, "minimum.ovf"))
     @test isfile(joinpath(folder, "hessian_modes.txt"))
     @test isfile(joinpath(folder, "attempts.txt"))
@@ -190,14 +185,15 @@ function test_automatic_transition()
     @test isfile(joinpath(folder, "transition_01", "energy.txt"))
     @test isfile(joinpath(folder, "transition_01", "distance.txt"))
     @test isfile(joinpath(folder, "transition_01", "saddle.ovf"))
-    @test !isdir(joinpath(folder, "candidates"))
-    @test !isdir(joinpath(folder, "diagnostics"))
-
-    resumed = find_transitions(
-        transition_macrospin, [1.0, 0.0, 0.0];
-        resume_result=result, directions=(1,), n_transitions=1)
-    @test length(resumed.transitions) == 1
-    @test length(resumed.attempts) == 1
+    @test_throws ErrorException find_transitions(transition_macrospin,
+        [1.0,0,0]; resume_result=result)
+    if length(result.transitions)==1
+        path=only(result.transitions)
+        @test path.ordinary_converged && path.climbing_converged
+        @test path.saddle.first_order
+        @test path.forward_barrier/meV ≈ 1 atol=1e-5
+        @test path.reverse_barrier/meV ≈ 1 atol=1e-5
+    end
 end
 
 @using_gpu()
