@@ -293,19 +293,30 @@ include("mc/kernels.jl")
 include("mc/mc_helper.jl")
 include("mc/mc.jl")
 
+include("optimization/energy.jl")
 include("neb/neb.jl")
 include("neb/math.jl")
 include("neb/neb_kernels.jl")
+include("neb/energy_relax.jl")
 
 include("eigen/util.jl")
 include("eigen/eigen.jl")
 
 include("transition/hessian.jl")
+include("transition/block_modes.jl")
 include("transition/symmetry.jl")
 include("transition/solvers.jl")
 include("transition/minimum_mode.jl")
+include("transition/spirit.jl")
+include("transition/adaptive_mmf.jl")
 include("transition/gneb.jl")
 include("transition/transition.jl")
+include("transition/native_workflow.jl")
+include("transition/auto_spectrum.jl")
+include("transition/auto_minima.jl")
+include("transition/auto_band.jl")
+include("transition/auto_network.jl")
+include("transition/saddle_search.jl")
 
 include("tools/rotation.jl")
 include("tools/projection.jl")
@@ -315,6 +326,10 @@ include("adjoint/Adjoint.jl")
 include("amr/AMR.jl")
 include("precompile.jl")
 
-function __init__() end
+function __init__()
+    # Capture the loaded version once; edits made during a long calculation
+    # must not silently relabel its output as a newer implementation.
+    _SPS_LOADED_SOURCE_PROVENANCE[]=_sps_read_source_provenance()
+end
 
 end #module

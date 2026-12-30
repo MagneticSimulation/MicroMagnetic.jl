@@ -410,6 +410,11 @@ Relaxes the system using either the `LLG` or `SD` driver. This function is compa
 - `save_m_every::Int`: Interval for saving magnetization data. A negative value disables magnetization saving while `save_m_every=0` saves magnetization only at the end of the relaxation (also when `max_steps` is reached without convergence).
 - `using_time_factor::Bool`: Set to `false` for unitless models: the deg/ns conversion is dropped and the `SD` reading stays the raw gradient norm. Default is `true`.
 - `update_time::Float64`: Time interval (in seconds) for updating visualization data. Default is `1.0`.
+- `stopping_force=nothing`: Set a positive value to use CPU Float64 native SD energy optimization, returning `OptimizationReport`. It requires `driver="SD"` and stops on `maximum_i(norm(grad_i(E)))/E0`; `stopping_dmdt` and its time conversion are then unused.
+- `energy_scale=:auto`: Fixed reference energy `E0` in joules, or `EnergyScale`. The atomistic and FD micromagnetic adapters convert fields to energy derivatives separately.
+- `maximum_step=0.05`: Maximum rotation of an active spin per energy optimization step, in radians. Step shortening never loosens `stopping_force`.
+- `save_trajectory_every=0`: Positive values retain intermediate states in the returned energy report. Zero retains just the starting and final states. Legacy file saving arguments are not used in this mode; save the final spin explicitly or use `on_step(sim, diagnostics)`.
+- `on_step=nothing`: Optional callback after each accepted energy SD step. Treat the supplied simulation as read-only; it may be used to save progress. This is not a restart of the SD optimizer history.
 
 **Examples:**
 
@@ -418,11 +423,18 @@ Relaxes the system using either the `LLG` or `SD` driver. This function is compa
 ```
 """
 function relax(sim::AbstractSim; max_steps=10000, stopping_dmdt=0.01, save_data_every=0,
-               save_m_every=0, using_time_factor=true, maxsteps=nothing, output="ovf", update_time=1.0)
+               save_m_every=0, using_time_factor=true, maxsteps=nothing, output="ovf", update_time=1.0,
+               stopping_force=nothing, energy_scale=:auto, maximum_step=0.05,
+               save_trajectory_every=0, max_backtracks=40,on_step=nothing)
     if !isnothing(maxsteps)
         @warn "The parameter 'maxsteps' is deprecated. Please use 'max_steps' in relax function."
         max_steps = maxsteps
     end
+    if !isnothing(stopping_force)
+        return _relax_energy_sd!(sim; max_steps, stopping_force, energy_scale,
+                                maximum_step, save_trajectory_every, max_backtracks,on_step)
+    end
+    isnothing(on_step) || throw(ArgumentError("on_step currently requires stopping_force energy relaxation"))
 
     # relax works with any driver that carries an integrator (LLG family and
     # InertialLLG); SD and EmptyDriver do not

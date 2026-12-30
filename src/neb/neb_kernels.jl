@@ -1,5 +1,19 @@
 using LinearAlgebra
 
+@kernel function _neb_mask_kernel!(vector,@Const(pins))
+    i=@index(Global)
+    if pins[i]
+        vector[3i-2]=0
+        vector[3i-1]=0
+        vector[3i]=0
+    end
+end
+
+@kernel function _neb_distance_mask_kernel!(distance,@Const(pins))
+    i=@index(Global)
+    pins[i] && (distance[i]=0)
+end
+
 @kernel function cartesian2spherical_kernel!(@Const(m), spherical)
     id = @index(Global)
     j = 3 * (id - 1)
@@ -34,13 +48,37 @@ end
     inner = clamp(inner, -1.0, 1.0)
 
     theta = acos(inner)
-    if !(theta == 0.0)
+    if inner > 1 - 8eps(eltype(res))
+        @inbounds res[j + 1] = (1-t)*x1[j+1] + t*x2[j+1]
+        @inbounds res[j + 2] = (1-t)*x1[j+2] + t*x2[j+2]
+        @inbounds res[j + 3] = (1-t)*x1[j+3] + t*x2[j+3]
+    elseif inner < -1 + 8eps(eltype(res))
+        # Antipodal spins do not determine a unique great circle. Use a
+        # reproducible orthogonal axis, keeping the supplied endpoints exact.
+        ax, ay, az = abs(x1[j+1]), abs(x1[j+2]), abs(x1[j+3])
+        ux = ax <= ay && ax <= az ? one(t) : zero(t)
+        uy = ay < ax && ay <= az ? one(t) : zero(t)
+        uz = ux == 0 && uy == 0 ? one(t) : zero(t)
+        radial = ux*x1[j+1] + uy*x1[j+2] + uz*x1[j+3]
+        ux -= radial*x1[j+1]; uy -= radial*x1[j+2]; uz -= radial*x1[j+3]
+        un = sqrt(ux*ux+uy*uy+uz*uz)
+        c, s = cos(pi*t), sin(pi*t)/un
+        @inbounds res[j+1] = t == 1 ? x2[j+1] : c*x1[j+1]+s*ux
+        @inbounds res[j+2] = t == 1 ? x2[j+2] : c*x1[j+2]+s*uy
+        @inbounds res[j+3] = t == 1 ? x2[j+3] : c*x1[j+3]+s*uz
+    else
         sin_theta = sin(theta)
         a = sin((1 - t) * theta) / sin_theta
         b = sin(t * theta) / sin_theta
         @inbounds res[j + 1] = a * x1[j + 1] + b * x2[j + 1]
         @inbounds res[j + 2] = a * x1[j + 2] + b * x2[j + 2]
         @inbounds res[j + 3] = a * x1[j + 3] + b * x2[j + 3]
+    end
+    rn = sqrt(res[j+1]^2+res[j+2]^2+res[j+3]^2)
+    if rn > 0
+        @inbounds res[j+1] /= rn
+        @inbounds res[j+2] /= rn
+        @inbounds res[j+3] /= rn
     end
 end
 

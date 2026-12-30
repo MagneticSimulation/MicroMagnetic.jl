@@ -5,6 +5,7 @@ using CUDA
 using CUDA.CUSPARSE
 using CUDA.CUFFT
 using SparseArrays: AbstractSparseMatrixCSC
+include("sps_cuda.jl")
 
 CUDA.allowscalar(false)
 

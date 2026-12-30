@@ -24,6 +24,8 @@ mutable struct NEB{T<:AbstractFloat} <: AbstractSim
     saver_distance::DataSaver
     spring_constant::Float64
     pins::AbstractArray{Bool,1}
+    force_units::Symbol
+    energy_adapter::Union{Nothing,EnergyAdapter}
     NEB{T}() where {T<:AbstractFloat} = new()
 end
 
@@ -42,6 +44,8 @@ Create a NEB instance.
 - `spring_constant::Float64=1.0e5`: Spring constant used in the NEB simulation.
 - `driver::String="LLG"`: Driver for the NEB simulation. Options are `"SD"` or `"LLG"`.
 - `clib_image::Int=-1`: Optional parameter for specifying a particular image in the library (default is -1).
+- `force_units=:field`: Legacy field-based band force. Use `:reduced_energy` with `driver="SD"` and `energy_scale` for dimensionless energy-gradient forces in both supported models. In that mode the default spring constant is `1.0`, and call `relax(neb; stopping_force=...)` to obtain a convergence report.
+- `energy_scale=:auto`: The fixed reference energy in joules for `:reduced_energy`. Returned image energies remain joules. `clib_image` indexes free images; a final path including both endpoints uses column `clib_image+1`.
 - `integrator::String="BS23"`: Time integration method. Options:
     - Fixed step methods: `"Heun"`, `"RungeKutta"`, `"RungeKuttaCayley"`
     - Adaptive step methods: `"DormandPrince"` (DOPRI54), `"BS23"`, `"CashKarp54"`, `"Fehlberg54"` (RKF54)
@@ -81,9 +85,14 @@ relax(neb; stopping_dmdt=0.1, save_vtk_every=1000, max_steps=5000)
 ```
 """
 function NEB(sim::AbstractSim, given_images::TupleOrArray,
-             frames_between_images::TupleOrArray; name="NEB", spring_constant=1.0e5,
-             driver="LLG", integrator="BS23", clib_image=-1)
-    n_total = sim.mesh.nx * sim.mesh.ny * sim.mesh.nz
+             frames_between_images::TupleOrArray; name="NEB", spring_constant=nothing,
+             driver="LLG", integrator="BS23", clib_image=-1,
+             force_units::Symbol=:field, energy_scale=:auto)
+    force_units in (:field,:reduced_energy) || throw(ArgumentError("Unknown NEB force units"))
+    force_units === :reduced_energy && driver != "SD" && throw(ArgumentError("Reduced-energy NEB currently uses SD; it is not a physical LLG field"))
+    spring_constant = isnothing(spring_constant) ? (force_units===:field ? 1e5 : 1.0) : spring_constant
+    isfinite(spring_constant) && spring_constant>0 || throw(ArgumentError("Invalid spring constant"))
+    n_total = sim.n_total
     n_images = sum(frames_between_images) + length(given_images) - 2
 
     if n_images <= 0
@@ -96,6 +105,8 @@ function NEB(sim::AbstractSim, given_images::TupleOrArray,
     neb.n_total = n_total * n_images
     neb.dof = 3 * sim.n_total
     neb.sim = sim
+    neb.force_units = force_units
+    neb.energy_adapter = force_units===:reduced_energy ? energy_adapter(sim;energy_scale) : nothing
     neb.name = name
     neb.image_l = create_zeros(3 * sim.n_total)
     neb.image_r = create_zeros(3 * sim.n_total)
@@ -110,13 +121,23 @@ function NEB(sim::AbstractSim, given_images::TupleOrArray,
     neb.clib_image = clib_image
     neb.nsteps = 0
 
-    # repeat materialises on the host (a Fill expands there); copy onto the
-    # active backend so the chain kernels never see a CPU array on GPU
-    neb.pins = kernel_array(Array(repeat(sim.pins, n_images)))
+    magnetic = force_units === :reduced_energy ? neb.energy_adapter.weights .> 0 : trues(n_total)
+    active = magnetic .& .!Array(sim.pins)
+    neb.pins = kernel_array(Vector{Bool}(repeat(.!active, n_images)))
     given_images_aligned = []
     for i in 1:length(given_images)
         init_m0(sim, given_images[i])
         push!(given_images_aligned, Array(sim.spin))
+    end
+    if force_units === :reduced_energy
+        for state in given_images_aligned
+            all(isfinite,state) || throw(ArgumentError("Nonfinite NEB input"))
+            for i in 1:n_total
+                j=3i-2:3i
+                magnetic[i] && abs(norm(view(state,j))-1)>1e-10 && throw(ArgumentError("Nonunit magnetic site $i"))
+                !active[i] && norm(view(state,j)-view(given_images_aligned[1],j))>1e-10 && throw(ArgumentError("Fixed/nonmagnetic NEB site $i differs between images"))
+            end
+        end
     end
 
     images = init_images(given_images_aligned, frames_between_images, sim.n_total)
@@ -151,6 +172,8 @@ end
 
 function init_images(given_images::TupleOrArray, frames_between_images::TupleOrArray,
                      n_total)
+    length(frames_between_images) == length(given_images)-1 || throw(DimensionMismatch("One interpolation count per segment is required"))
+    all(n -> n isa Integer && n >= 0,frames_between_images) || throw(ArgumentError("Interpolation counts must be nonnegative integers"))
     n_images = length(given_images) + sum(frames_between_images)
     images = zeros(3 * n_total, n_images)
     images[:, 1] .= given_images[1]
@@ -162,9 +185,9 @@ function init_images(given_images::TupleOrArray, frames_between_images::TupleOrA
                                                 j / (frames_between_images[i] + 1), n_total)
                 image_count += 1
             end
-            images[:, image_count] .= given_images[i + 1]
-            image_count += 1
         end
+        images[:, image_count] .= given_images[i + 1]
+        image_count += 1
     end
     return images
 end
@@ -218,11 +241,22 @@ function effective_field_energy(neb::NEB, spin::AbstractArray)
 
     for n in 1:(neb.n_images)
         f = view(neb.field, ((n - 1) * dof + 1):(n * dof))
-        m = view(neb.spin, ((n - 1) * dof + 1):(n * dof))
+        m = view(spin, ((n - 1) * dof + 1):(n * dof))
         effective_field_energy(sim, m, 0.0) # will compute the effective field and energy
         f .= sim.field
+        if neb.force_units === :reduced_energy
+            a=neb.energy_adapter
+            for i in 1:sim.n_total
+                j=3i-2:3i
+                @views f[j] .*= a.weights[i]/a.scale.joules
+                radial=dot(view(f,j),view(m,j))
+                @views f[j] .-= radial .* m[j]
+            end
+        end
         neb.energy_cpu[n + 1] = sum(sim.energy)
     end
+    mask! = _neb_mask_kernel!(get_backend(neb.spin),groupsize[])
+    mask!(neb.field,neb.pins;ndrange=neb.n_total)
     return copyto!(neb.energy, neb.energy_cpu)
 end
 
@@ -235,11 +269,17 @@ function compute_distance(neb::NEB, spin::AbstractArray)
     kernel! = compute_distance_kernel!(get_backend(spin), groupsize[])
 
     for n in 0:N
-        m1 = n == 0 ? neb.image_l : view(neb.spin, ((n - 1) * dof + 1):(n * dof))
-        m2 = n == N ? neb.image_r : view(neb.spin, (n * dof + 1):((n + 1) * dof))
+        m1 = n == 0 ? neb.image_l : view(spin, ((n - 1) * dof + 1):(n * dof))
+        m2 = n == N ? neb.image_r : view(spin, (n * dof + 1):((n + 1) * dof))
 
         kernel!(m1, m2, ds; ndrange=n_total)
+        mask! = _neb_distance_mask_kernel!(get_backend(neb.spin),groupsize[])
+        mask!(ds,neb.pins;ndrange=n_total)
         neb.distance[n + 1] = LinearAlgebra.norm(ds)
+        if neb.force_units === :reduced_energy
+            isfinite(neb.distance[n+1]) && neb.distance[n+1] > eps(eltype(spin)) ||
+                error("Repeated or invalid NEB images at segment $(n+1)")
+        end
     end
 
     return nothing
@@ -254,11 +294,14 @@ function compute_tangents(neb::NEB, spin::AbstractArray)
 
     kernel! = reduce_tangent_kernel!(get_backend(spin), groupsize[])
     kernel!(neb.tangent, spin; ndrange=neb.n_total)
+    mask! = _neb_mask_kernel!(get_backend(neb.spin),groupsize[])
+    mask!(neb.tangent,neb.pins;ndrange=neb.n_total)
 
     dof = neb.dof
     for n in 1:N
         t = view(neb.tangent, (dof * (n - 1) + 1):(dof * n))
         norm_t = LinearAlgebra.norm(t)
+        isfinite(norm_t) && norm_t > 0 || error("NEB image $n has a zero or invalid tangent; inspect repeated images")
         t .= t / norm_t
     end
 
@@ -270,7 +313,14 @@ end
 _sd_gamma(neb::NEB) = _sd_gamma(neb.sim)
 
 function relax(sim::NEB; max_steps=10000, stopping_dmdt=0.01, save_data_every=1,
-               save_vtk_every=-1, using_time_factor=true, vtk_folder="vtks")
+               save_vtk_every=-1, using_time_factor=true, vtk_folder="vtks",
+               stopping_force=nothing, maximum_step=0.05, max_backtracks=20,
+               save_trajectory_every=0)
+    if !isnothing(stopping_force)
+        sim.force_units===:reduced_energy || throw(ArgumentError("stopping_force requires NEB force_units=:reduced_energy"))
+        return _relax_native_neb!(sim;max_steps,stopping_force,maximum_step,max_backtracks,save_data_every)
+    end
+    sim.force_units===:reduced_energy && throw(ArgumentError("Specify stopping_force for reduced-energy NEB"))
 
     # relax works with any driver that carries an integrator
     llg_driver = hasproperty(sim.driver, :integrator)

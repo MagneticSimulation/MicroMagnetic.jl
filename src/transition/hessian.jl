@@ -1,5 +1,7 @@
 export HessianModes, compute_hessian_modes
 
+using Printf
+
 # The tangent-space Hessian construction follows the systematic saddle-point
 # search formulation for spin systems introduced in
 # G. P. Müller et al., Phys. Rev. Lett. 121, 197202 (2018),
@@ -184,15 +186,7 @@ end
 end
 
 function _transition_weights(sim)
-    if hasproperty(sim, :mu_s)
-        return Array(sim.mu_s)
-    elseif hasproperty(sim, :mu0_Ms)
-        mesh = sim.mesh
-        volume = hasproperty(mesh, :volume) ? mesh.volume :
-                 mesh.dx * mesh.dy * mesh.dz
-        return Array(sim.mu0_Ms) .* volume
-    end
-    error("The simulation does not provide mu_s or mu0_Ms energy weights.")
+    return _energy_weights(sim)
 end
 
 function _TransitionBackend(create_sim::F) where {F}
@@ -216,6 +210,7 @@ end
 
 const _AffineAtomisticInteraction = Union{
     Zeeman,
+    Anisotropy,
     HeisenbergExchange,
     SpatialHeisenberg,
     HeisenbergDMI,
@@ -224,12 +219,17 @@ const _AffineAtomisticInteraction = Union{
     HeisenbergTubeBulkDMI,
 }
 
+const _AffineMicroInteraction = Union{Zeeman,Anisotropy,Exchange,DMI,Demag,DirectDemag}
+
 function _supports_affine_transition_hessian(backend::_TransitionBackend)
     sim = backend.evaluator
-    return sim isa AtomisticSim &&
-           all(weight -> weight > 0, Array(sim.mu_s)) &&
-           all(interaction -> interaction isa _AffineAtomisticInteraction,
-               sim.interactions)
+    all(>(0),_energy_weights(sim)) || return false
+    if sim isa AtomisticSim
+        return all(interaction -> interaction isa _AffineAtomisticInteraction,sim.interactions)
+    elseif sim isa MicroSim && sim.mesh isa FDMesh
+        return all(interaction -> interaction isa _AffineMicroInteraction,sim.interactions)
+    end
+    return false
 end
 
 function _prepare_transition_hessian(backend::_TransitionBackend, spin)
@@ -247,7 +247,9 @@ function _prepare_transition_hessian(backend::_TransitionBackend, spin)
         get_backend(spin), groupsize[])
     kernel!(base_gradient, sim.field, backend.weights, backend.active;
             ndrange=length(backend.active_cpu))
-    return (constant_field=constant_field, base_gradient=base_gradient)
+    scratch=spin isa Vector{Float64} ?
+        (direction=similar(spin),lifted=similar(spin),applied=similar(spin)) : nothing
+    return (constant_field=constant_field, base_gradient=base_gradient,cpu_scratch=scratch)
 end
 
 function _copy_transition!(destination, source)
@@ -322,6 +324,16 @@ function _maximum_site_norm(vector, backend::_TransitionBackend)
     kernel! = _site_norm_kernel!(get_backend(vector), groupsize[])
     kernel!(site_norms, vector, backend.active; ndrange=length(backend.active_cpu))
     return Float64(maximum(site_norms))
+end
+
+function _maximum_site_norm(vector::Vector{Float64},backend::_TransitionBackend)
+    largest=0.0
+    @inbounds for i in eachindex(backend.active_cpu)
+        backend.active_cpu[i] || continue
+        j=3i-2
+        largest=max(largest,hypot(vector[j],vector[j+1],vector[j+2]))
+    end
+    return largest
 end
 
 function _normalize_tangent!(vector, spin, backend::_TransitionBackend)
@@ -508,13 +520,14 @@ function _apply_transition_hessian_2N!(
     output_2N, backend::_TransitionBackend, spin, tangent_2N, basis,
     finite_difference_step, hessian_context, symmetry)
 
-    lifted = create_zeros(length(spin))
+    scratch=isnothing(hessian_context) ? nothing : hessian_context.cpu_scratch
+    lifted = isnothing(scratch) ? create_zeros(length(spin)) : scratch.lifted
     _lift_vector_from_2N!(lifted, tangent_2N, basis, backend)
     if !isnothing(symmetry)
         source = copy(lifted)
         _project_transition_vector!(lifted, source, spin, symmetry, backend)
     end
-    applied_3N = create_zeros(length(spin))
+    applied_3N = isnothing(scratch) ? create_zeros(length(spin)) : scratch.applied
     _apply_constrained_transition_hessian!(
         applied_3N, backend, spin, lifted, finite_difference_step,
         hessian_context, symmetry)
@@ -531,7 +544,8 @@ function _apply_transition_hessian!(
 
     finite_difference_step > 0 ||
         error("finite_difference_step must be positive.")
-    direction = similar(spin)
+    scratch=isnothing(hessian_context) ? nothing : hessian_context.cpu_scratch
+    direction = isnothing(scratch) ? similar(spin) : scratch.direction
     copyto!(direction, tangent)
     _project_tangent!(direction, spin, backend)
     direction_scale = _maximum_site_norm(direction, backend)
@@ -593,8 +607,18 @@ end
 
 function _orthogonalize_columns!(vector, matrix, columns)
     for _ in 1:2, column in 1:columns
-        q = view(matrix, :, column)
+        q = copy(view(matrix, :, column))
         vector .-= dot(q, vector) .* q
+    end
+    return vector
+end
+
+# CPU MGS2 uses strided views and in-place BLAS. Copying every basis column
+# allocated O(N*k^2) temporary data in each restart on large spin systems.
+function _orthogonalize_columns!(vector::Vector{Float64},matrix::Matrix{Float64},columns)
+    for _ in 1:2, column in 1:columns
+        q=view(matrix,:,column)
+        BLAS.axpy!(-dot(q,vector),q,vector)
     end
     return vector
 end
@@ -613,6 +637,12 @@ function _lanczos_start(start, spin, backend, locked, rng, symmetry)
         _device_vector(randn(rng, eltype(spin), length(spin)))
     else
         _device_vector(start)
+    end
+    # A warm start can be an exact higher eigenvector. A reproducible random
+    # component prevents premature Krylov breakdown in that invariant subspace.
+    if !isnothing(start)
+        noise = _device_vector(randn(rng, eltype(spin), length(spin)))
+        q .+= (0.01 * norm(q) / norm(noise)) .* noise
     end
     _project_tangent!(q, spin, backend)
     if !isnothing(symmetry)
@@ -647,7 +677,8 @@ function _lowest_hessian_mode(backend, spin, locked, start;
     best_vector = copy(q)
     n = length(spin)
 
-    for _ in 1:maximum_restarts
+    for restart in 1:maximum_restarts
+        restart_start_time = time()
         dimension = min(krylov_dimension, n - length(locked))
         basis = create_zeros(n, dimension)
         diagonal = zeros(Float64, dimension)
@@ -694,11 +725,13 @@ function _lowest_hessian_mode(backend, spin, locked, start;
         _apply_constrained_transition_hessian!(
             applied, backend, spin, ritz, finite_difference_step,
             hessian_context, symmetry)
-        _orthogonalize!(applied, locked)
         value = Float64(dot(ritz, applied))
         residual_vector = applied .- value .* ritz
-        _orthogonalize!(residual_vector, locked)
         residual = Float64(norm(residual_vector))
+        @printf("[Hessian]   restart %d/%d: dim=%d eigenvalue=%+.4e residual=%.4e elapsed=%.1fs\n",
+                restart, maximum_restarts, actual_dimension, value, residual,
+                time() - restart_start_time)
+        flush(stdout)
         if residual < best_residual
             best_value, best_residual = value, residual
             copyto!(best_vector, ritz)
@@ -742,6 +775,10 @@ function _lanczos_start_2N(start_3N, spin, basis, backend, locked_2N, rng, symme
     else
         _symmetric_tangent_2N(start_3N)
     end
+    if !isnothing(start_3N)
+        noise = _symmetric_tangent_2N(randn(rng, eltype(spin), length(spin)))
+        norm(noise) > 0 && (q .+= (0.01 * norm(q) / norm(noise)) .* noise)
+    end
     _orthogonalize!(q, locked_2N)
     if norm(q) <= 1e-14
         q = _symmetric_tangent_2N(randn(rng, eltype(spin), length(spin)))
@@ -771,7 +808,8 @@ function _lowest_hessian_mode_2N(backend, spin, basis, locked_2N, start_3N;
     best_value, best_residual = Inf, Inf
     best_vector = copy(q)
 
-    for _ in 1:maximum_restarts
+    for restart in 1:maximum_restarts
+        restart_start_time = time()
         dimension = min(krylov_dimension, max(dim_2N - length(locked_2N), 1))
         krylov_basis = create_zeros(dim_2N, dimension)
         diagonal = zeros(Float64, dimension)
@@ -817,11 +855,13 @@ function _lowest_hessian_mode_2N(backend, spin, basis, locked_2N, start_3N;
         _apply_transition_hessian_2N!(
             applied, backend, spin, ritz, basis, finite_difference_step,
             hessian_context, symmetry)
-        _orthogonalize!(applied, locked_2N)
         value = Float64(dot(ritz, applied))
         residual_vector = applied .- value .* ritz
-        _orthogonalize!(residual_vector, locked_2N)
         residual = Float64(norm(residual_vector))
+        @printf("[Hessian]   restart %d/%d: dim=%d eigenvalue=%+.4e residual=%.4e elapsed=%.1fs\n",
+                restart, maximum_restarts, actual_dimension, value, residual,
+                time() - restart_start_time)
+        flush(stdout)
         if residual < best_residual
             best_value, best_residual = value, residual
             copyto!(best_vector, ritz)
@@ -850,7 +890,7 @@ function _compute_hessian_modes(backend::_TransitionBackend, spin;
                                 breakdown_tolerance=1e-30,
                                 random_seed=314159,
                                 symmetry=nothing,
-                                tangent_basis::Symbol=:full_2N)
+                                tangent_basis::Symbol=:full_2N,on_unconverged=nothing)
     n_modes > 0 || error("n_modes must be positive.")
     krylov_dimension >= n_modes ||
         error("krylov_dimension must be at least n_modes.")
@@ -866,8 +906,22 @@ function _compute_hessian_modes(backend::_TransitionBackend, spin;
     eigenvalues = zeros(Float64, n_modes)
     eigenvectors = zeros(Float64, length(spin), n_modes)
     residuals = zeros(Float64, n_modes)
+    function report_unconverged(mode,value,vector,residual)
+        if !isnothing(on_unconverged)
+            flags=trues(mode);flags[end]=false
+            on_unconverged(HessianModes(vcat(eigenvalues[1:mode-1],value),
+                hcat(eigenvectors[:,1:mode-1],Array(vector)),
+                vcat(residuals[1:mode-1],residual),flags))
+        end
+        error("Hessian mode $mode did not converge: residual=$residual J; enlarge Krylov dimension/restarts")
+    end
 
     for mode in 1:n_modes
+        mode_start_time = time()
+        locked_count = tangent_basis === :full_2N ? length(locked_2N) : length(locked)
+        @printf("[Hessian] mode %d/%d starting (locked=%d)...\n",
+                mode, n_modes, locked_count)
+        flush(stdout)
         start = if isnothing(initial_modes)
             nothing
         elseif initial_modes isa AbstractMatrix && mode <= size(initial_modes, 2)
@@ -892,6 +946,9 @@ function _compute_hessian_modes(backend::_TransitionBackend, spin;
             _lift_vector_from_2N!(vector, vector_2N, basis_2N, backend)
             _project_tangent!(vector, spin_device, backend)
             vector ./= norm(vector)
+            residual <= _hessian_residual_threshold(residual_tolerance,
+                relative_residual_tolerance, abs(value)) ||
+                report_unconverged(mode,value,vector,residual)
             push!(locked_2N, copy(vector_2N))
         else
             value, vector, residual = _lowest_hessian_mode(
@@ -904,11 +961,17 @@ function _compute_hessian_modes(backend::_TransitionBackend, spin;
                 breakdown_tolerance=breakdown_tolerance,
                 hessian_context=hessian_context,
                 rng=rng, symmetry=symmetry)
+            residual <= _hessian_residual_threshold(residual_tolerance,
+                relative_residual_tolerance, abs(value)) ||
+                report_unconverged(mode,value,vector,residual)
             push!(locked, copy(vector))
         end
         eigenvalues[mode] = value
         eigenvectors[:, mode] .= Array(vector)
         residuals[mode] = residual
+        @printf("[Hessian] mode %d/%d done: eigenvalue=%+.4e J residual=%.4e elapsed=%.1fs\n",
+                mode, n_modes, value, residual, time() - mode_start_time)
+        flush(stdout)
     end
     order = sortperm(eigenvalues)
     thresholds = residual_tolerance .+
@@ -968,19 +1031,57 @@ Lanczos iteration. Affine atomistic Hamiltonians use an exact
 Hessian-vector action; other models automatically use centered geodesic
 finite differences. `create_sim` must return an equivalent fresh simulation.
 The selected MicroMagnetic backend is used for field evaluations and vector
-operations. `finite_difference_step` is the angular, dimensionless spin
-displacement used by the fallback;
-`residual_tolerance` is in joules and `relative_residual_tolerance` is
-dimensionless.
+operations.
 
-`tangent_basis` selects the working space for the eigenvalue solve:
+# Arguments
 
-  * `:full_2N` (default): build the explicit 3N×2N orthonormal tangent basis `B` and run
-    Lanczos in the 2N tangent coordinates, matching Spirit's `basis_3Nx2N`.
-    The eigenvalues are identical to `:projective` but the reduced problem is
-    better conditioned, which helps small systems near degeneracies.
+## Required
+- `create_sim`: a zero-argument function that returns a fresh, equivalent
+  simulation. The simulation is used to evaluate energy gradients and fields.
+- `spin`: the spin configuration (3N-element vector) at which to compute the
+  Hessian modes. Typically the relaxed minimum state.
+
+## Hessian solve
+- `n_modes::Int=6`: number of lowest eigenpairs to compute.
+- `krylov_dimension::Int=max(28, n_modes + 2)`: size of the Krylov subspace
+  used in each Lanczos restart. Larger values can improve convergence of
+  nearly degenerate modes.
+- `maximum_restarts::Int=5`: maximum number of Lanczos restarts per mode.
+  The search stops early if the residual falls below the tolerance.
+- `residual_tolerance::Real=1e-28`: absolute residual tolerance for the
+  eigenvalue solve, in joules. A mode is considered converged when
+  ``||Hv - λv|| ≤ residual_tolerance + relative_residual_tolerance × |λ|``.
+- `relative_residual_tolerance::Real=5e-3`: dimensionless relative residual
+  tolerance applied as a fraction of ``|λ|``.
+- `breakdown_tolerance::Real=1e-30`: Lanczos breakdown threshold. If the new
+  Krylov vector has norm below this value, the iteration stops early.
+- `random_seed::Int=314159`: seed for the random initial Lanczos vector.
+  Fixed by default for reproducibility.
+- `initial_modes=nothing`: pre-supplied seed vectors for the Hessian solve.
+  Can be a single vector, a matrix with one column per mode, or `nothing`
+  to use random initialization. When provided, each seed is normalized and
+  orthogonalized before the Lanczos solve.
+
+## Finite difference
+- `finite_difference_step::Real=2e-3`: angular, dimensionless spin
+  displacement used when the Hamiltonian does not have an exact affine
+  Hessian-vector product. Ignored for affine atomistic Hamiltonians.
+
+## Tangent basis
+`tangent_basis::Symbol=:full_2N` selects the working space for the eigenvalue solve:
+
+  * `:full_2N` (default): build the explicit 3N×2N orthonormal tangent basis
+    ``B`` and run Lanczos in the 2N tangent coordinates, matching Spirit's
+    `basis_3Nx2N`. The eigenvalues are identical to `:projective` but the
+    reduced problem is better conditioned, which helps small systems near
+    degeneracies.
   * `:projective`: matrix-free Lanczos in 3N with repeated radial projections,
     retained as a compatibility option for large systems.
+
+# Returns
+
+A `HessianModes` struct containing eigenvalues (sorted ascending), eigenvectors
+(on CPU), residuals, and a convergence flag per mode. All values are in joules.
 
 The tangent-space construction and low-mode search follow the systematic
 saddle-point search (SPS) formulation of G. P. Müller et al., *Phys. Rev.
@@ -1012,4 +1113,14 @@ function compute_hessian_modes(create_sim, spin;
         breakdown_tolerance=breakdown_tolerance,
         random_seed=random_seed,
         tangent_basis=tangent_basis)
+end
+
+function _certified_hessian_index(modes::HessianModes, tolerance)
+    length(modes.eigenvalues) >= 2 || return nothing
+    all(modes.converged) || return nothing
+    all(isfinite, modes.eigenvalues) && all(isfinite, modes.residuals) || return nothing
+    negative = modes.eigenvalues .+ modes.residuals .< -tolerance
+    nonnegative = modes.eigenvalues .- modes.residuals .>= -tolerance
+    all(negative .| nonnegative) || return nothing
+    return count(negative)
 end

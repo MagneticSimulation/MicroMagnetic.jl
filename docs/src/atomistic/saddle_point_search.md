@@ -4,120 +4,131 @@ ShareDefaultModule = true
 
 # Saddle-point search (SPS)
 
-Systematic saddle-point search (SPS) starts from one relaxed magnetic state.
-It follows low Hessian modes to first-order saddle points, relaxes both sides of
-each saddle, and refines accepted connections with the geodesic nudged elastic
-band (GNEB) method. Transition mechanisms are identified from the resulting
-states and paths; they are not assigned to Hessian modes in advance.
+Starting from a single skyrmion, we use saddle-point search (SPS) to find
+out how it can disappear or split into two. We use the model in Fig. 2 of
+[Müller *et al.*, Phys. Rev. Lett. **121**, 197202 (2018)](https://doi.org/10.1103/PhysRevLett.121.197202).
 
-This example uses the atomistic skyrmion model from Müller *et al.* with an
-open ``40 × 40 × 1`` lattice, ``J = 1 meV``, ``D/J = 0.45``, and
-``B_z = 0.8 D²/(μ_s J)``. The complete runnable script is
-[`examples/skyrmion_sps.jl`](https://github.com/MagneticSimulation/MicroMagnetic.jl/blob/master/examples/skyrmion_sps.jl).
+!!! note "Simulation parameters"
+    | Parameter | Value |
+    | :----: | :----: |
+    | Lattice | $40 \times 40 \times 1$ with open boundaries |
+    | Magnetic moment | $\mu_s = \mu_B$ |
+    | Exchange constant | $J = 1\,\mathrm{meV}$ |
+    | Bulk DMI | $D/J = 0.45$ |
+    | External field | $B_z = 0.8 D^2/(\mu_s J)$ |
 
-## Define the model
+## Model and initial state
 
-```julia
+We use a square lattice with nearest-neighbour exchange, bulk DMI and a
+magnetic field along $+z$. The search calls `model()` whenever it needs a
+fresh simulation with the same interactions.
+
+````@example
 using MicroMagnetic
-using CairoMakie
-
-@using_gpu()
+using LinearAlgebra
+BLAS.set_num_threads(1)
 
 const N = 40
 const J = 1.0meV
 const D = 0.45J
-const MU_S = mu_B
-const B_Z = 0.8D^2 / (MU_S * J)
+const Bz = 0.8D^2 / (mu_B * J)
 
-function build_sim()
-    mesh = CubicMesh(; nx=N, ny=N, nz=1, pbc="open")
+function model()
+    mesh = CubicMesh(nx=N, ny=N, nz=1, pbc="open")
     sim = Sim(mesh; driver="SD", save_data=false)
-    set_mu_s(sim, MU_S)
+    set_mu_s(sim, mu_B)
     add_exch(sim, J)
     add_dmi(sim, D)
-    add_zeeman(sim, (0, 0, B_Z))
+    add_zeeman(sim, (0, 0, Bz))
     return sim
+end
+nothing #hide
+````
+
+We place a Bloch skyrmion at the centre of the sample. The polar angle
+decreases linearly from $\pi$ at the core to zero at a radius of eight
+lattice spacings. The skyrmion is free to change size during relaxation.
+
+````@example
+function m0(i, j, k, dx, dy, dz)
+    x, y = i - (N+1)/2, j - (N+1)/2
+    r = hypot(x, y)
+    theta = pi * max(1 - r/8, 0)
+    a = sin(theta) / max(r, eps())
+    return (a*y, -a*x, cos(theta))
+end
+
+using Logging #hide
+with_logger(NullLogger()) do #hide
+global sim #hide
+sim = model()
+init_m0(sim, m0)
+end #hide
+nothing #hide
+````
+
+## Finding the saddle points
+
+Pass the function `model` and the initial spin configuration to
+`sps_saddles`. The search relaxes the skyrmion and tries both signs of the
+lowest Hessian modes and a few linear combinations of them. As the spins
+move, SPS updates the search direction. Once the curvature turns negative,
+SPS reverses the component of the force along this direction.
+
+```julia
+net = sps_saddles(model, sim.spin)
+```
+
+At each candidate saddle, SPS checks that the Hessian has exactly one
+negative eigenvalue. It then displaces the spins in both directions along
+the unstable mode and relaxes them. One branch must return to the initial
+skyrmion. The other gives the final state.
+
+## Escape, collapse and duplication
+
+The field is perpendicular to the sample, so a quarter turn of the square
+lattice leaves the energy unchanged. We use `sps_c4_groups` to compare the
+initial state, saddle and final state under the same rotation. We keep
+one representative of each group in `paths`.
+
+```julia
+groups = sps_c4_groups(net, sim.mesh)
+paths = [net.edges[first(g)] for g in groups]
+for (g, edge) in zip(groups, paths)
+    E = edge.forward_barrier / meV
+    println("Edges $g, barrier = $(round(E; digits=5)) meV")
 end
 ```
 
-Initialize and relax one skyrmion before starting SPS. The example script
-contains the short `initial_skyrmion` function used below.
+The seven saddle points fall into three groups. The mode numbers below
+refer to the trials that found each saddle in this run.
 
-```julia
-sim = build_sim()
-init_m0(sim, initial_skyrmion)
-relax(sim; max_steps=50_000, stopping_dmdt=1e-5,
-      save_data_every=-1, save_m_every=-1)
-minimum = Float64.(Array(sim.spin))
-```
+| Mechanism | Initial modes in this run | Saddle points | Barrier (meV) |
+| :--- | :---: | :---: | ---: |
+| Escape | 1 and 2 | 4 | 4.270 |
+| Collapse | 3 | 1 | 4.784 |
+| Duplication | 4 | 2 | 6.555 |
 
-## Search and plot transition paths
+The skyrmion can leave through any of the four edges or shrink at the
+centre. Both processes end in the same state. In the third path, the
+skyrmion stretches along either diagonal and splits into two.
 
-```julia
-result = find_transitions(
-    build_sim, minimum;
-    n_modes=8,
-    directions=(-1, 1),
-    exploration_depth=1,
-    n_transitions=3,
-    images=21,
-    output_folder="skyrmion_sps",
-)
+![Saddle points (top) and final states (bottom) for the three transitions](assets/sps_states.png)
 
-plot_transition_paths(
-    result; output="skyrmion_sps/transition_paths.png")
-```
+The curves join the two downhill trajectories at each saddle point (dot).
+Energies are relative to the relaxed skyrmion. We show one path for each
+mechanism.
 
-`find_transitions` records failed candidates and continues exploring the
-remaining mode/direction pairs. An accepted path has two distinct endpoint
-minima, an index-one saddle, and converged ordinary and climbing-image GNEB
-bands. Energies and forces use joules internally; the path plot displays
-relative energy in meV by default.
+![Energy along the escape, collapse and duplication paths](assets/sps_barriers.png)
 
-The root output folder contains `minimum.ovf`, `hessian_modes.txt`,
-`attempts.txt`, and `transitions_energy.txt`. Each accepted `transition_XX`
-folder contains the saddle, 21 path-image OVF files, `energy.txt`, and
-`distance.txt`; rejected candidates do not create folders. As in the legacy
-`NEB` output, the energy table stores absolute energies in joules and the
-distance table stores dimensionless geodesic distances. The combined table
-additionally provides energy above the path minimum in joules and meV, while
-plots use ``(E-E_min)/meV``, matching the current NEB documentation example.
-Set `save_diagnostics=true` only when MMF and GNEB iteration histories are
-needed. A CUDA, AMDGPU, oneAPI, or Metal package can be loaded before
-`@using_gpu()`; otherwise the same script runs on the CPU.
+## Inspecting a path
 
-!!! note
-    The full ``40 × 40`` search is a production example and is not executed
-    during every documentation build. Its numerical result depends on the
-    physical model and tolerances, but users normally only need to change the
-    model parameters and the arguments of `find_transitions`, not the solver
-    strategy.
+For each `edge` in `paths`, `edge.path.images` stores one spin configuration
+per column. The saddle is at `edge.path.saddle_index` and the final minimum is
+`net.nodes[edge.to].spin`. The forward barrier is the energy difference between
+the saddle and the initial minimum, in joules.
 
-## References
-
-- G. P. Müller, P. F. Bessarab, S. M. Vlasov, F. Lux, N. S. Kiselev,
-  S. Blügel, V. M. Uzdin, and H. Jónsson, "Duplication, Collapse, and Escape
-  of Magnetic Skyrmions Revealed Using a Systematic Saddle Point Search
-  Method," *Physical Review Letters* **121**, 197202 (2018).
-  [doi:10.1103/PhysRevLett.121.197202](https://doi.org/10.1103/PhysRevLett.121.197202)
-
-- P. F. Bessarab, V. M. Uzdin, and H. Jónsson, "Method for finding mechanism
-  and activation energy of magnetic transitions, applied to skyrmion and
-  antivortex annihilation," *Computer Physics Communications* **196**,
-  335-347 (2015).
-  [doi:10.1016/j.cpc.2015.07.001](https://doi.org/10.1016/j.cpc.2015.07.001)
-
-- G. Henkelman and H. Jónsson, "Improved tangent estimate in the nudged
-  elastic band method for finding minimum energy paths and saddle points,"
-  *Journal of Chemical Physics* **113**, 9978-9985 (2000).
-  [doi:10.1063/1.1323224](https://doi.org/10.1063/1.1323224)
-
-- G. P. Müller *et al.*, "Spirit: Multifunctional framework for atomistic
-  spin simulations," *Physical Review B* **99**, 224414 (2019).
-  [doi:10.1103/PhysRevB.99.224414](https://doi.org/10.1103/PhysRevB.99.224414)
-
-- H. Schrautzer, M. Sallermann, P. F. Bessarab, and H. Jónsson,
-  "Identification of mechanisms of magnetic transitions using an efficient
-  method for converging on first-order saddle points," *Physical Review B*
-  **112**, 104433 (2025).
-  [doi:10.1103/z673-hhnp](https://doi.org/10.1103/z673-hhnp)
+`net.attempts` records the starting modes and the outcome of each trial.
+Of the 28 trials here, two repeated a saddle, four reached a saddle with
+two negative modes and 15 did not converge. A finite search can miss other
+transitions.
